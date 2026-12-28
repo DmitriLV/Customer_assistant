@@ -8,9 +8,10 @@ __pycache__/
 # Secrets
 .env
 
-# Local vector store and answer caches
+# Local vector store, answer caches, and exported logs
 chroma_db/
 *.db
+logs_*.csv
 
 # Earlier evaluation scripts
 evaluate_ragas1.py

@@ -4,8 +4,10 @@
 
 import sys
 import os
+import time
 from pathlib import Path
 from dotenv import load_dotenv
+from db_logger import DatabaseLogger
 from rag_pipeline import RAGPipeline
 
 # Загрузка переменных окружения из .env файла
@@ -29,6 +31,7 @@ def print_banner():
     print(banner)
     print("Введите 'exit' или 'quit' для выхода")
     print("Введите 'stats' для просмотра статистики")
+    print("Введите 'logs' для экспорта логов в CSV")
     print("Введите 'clear' для очистки кеша\n")
 
 
@@ -64,14 +67,16 @@ def print_response(result: dict):
     print(f"{'─'*60}\n")
 
 
-def print_stats(pipeline: RAGPipeline):
+def print_stats(pipeline: RAGPipeline, db_logger: DatabaseLogger):
     """
     Вывод статистики системы.
     
     Args:
         pipeline: экземпляр RAG pipeline
+        db_logger: логгер взаимодействий
     """
     stats = pipeline.get_stats()
+    log_stats = db_logger.get_stats()
     
     print(f"\n{'═'*60}")
     print("📊 СТАТИСТИКА СИСТЕМЫ")
@@ -90,6 +95,11 @@ def print_stats(pipeline: RAGPipeline):
     if stats['cache']['newest_entry']:
         print(f"   Последняя запись: {stats['cache']['newest_entry']}")
     
+    print("\n📝 Логи:")
+    print(f"   Всего запросов: {log_stats['total_requests']}")
+    print(f"   Из кеша: {log_stats['cached_requests']}")
+    print(f"   Среднее время ответа: {log_stats['avg_response_time_ms']:.0f} мс")
+
     print(f"\n🤖 Модель: {stats['model']}")
     print(f"🌐 Режим: {stats['mode']}")
     print(f"{'═'*60}\n")
@@ -117,6 +127,7 @@ def main():
             data_file="data/loveself-products.txt",
             model="gpt-4o-mini"
         )
+        db_logger = DatabaseLogger(db_path="logs.db")
         print("\n✅ Система готова к работе!\n")
         
     except Exception as e:
@@ -135,7 +146,16 @@ def main():
                 break
             
             if user_input.lower() == 'stats':
-                print_stats(pipeline)
+                print_stats(pipeline, db_logger)
+                continue
+
+            if user_input.lower() == 'logs':
+                filename = f"logs_console_{int(time.time())}.csv"
+                exported = db_logger.export_to_csv(output_path=filename, source="console")
+                if exported:
+                    print(f"✅ Логи экспортированы в файл: {filename}")
+                else:
+                    print("📝 Логов консоли пока нет")
                 continue
             
             if user_input.lower() == 'clear':
@@ -150,7 +170,26 @@ def main():
                 continue
             
             # Обработка запроса через RAG pipeline
-            result = pipeline.query(user_input)
+            start_time = time.time()
+            try:
+                result = pipeline.query(user_input)
+            except Exception as e:
+                db_logger.log_interaction(
+                    query=user_input,
+                    response=f"Ошибка: {e}",
+                    source="console",
+                    from_cache=False,
+                    response_time_ms=int((time.time() - start_time) * 1000),
+                )
+                raise
+
+            db_logger.log_interaction(
+                query=user_input,
+                response=result["answer"],
+                source="console",
+                from_cache=result["from_cache"],
+                response_time_ms=int((time.time() - start_time) * 1000),
+            )
             
             # Вывод результата
             print_response(result)

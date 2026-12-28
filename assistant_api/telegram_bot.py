@@ -7,6 +7,7 @@ import asyncio
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -14,6 +15,7 @@ from telegram import Update
 from telegram.constants import ChatAction
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
+from db_logger import DatabaseLogger
 from rag_pipeline import RAGPipeline
 
 # assistant_api/.env содержит TELEGRAM_BOT_TOKEN. Родительский .env — запасной источник ключей.
@@ -38,6 +40,7 @@ WELCOME_MESSAGE = """👋 Привет! Я AI ассистент с доступ
 Команды:
 /help - справка по использованию бота
 /stats - статистика базы знаний
+/logs - получить ваши логи в CSV
 
 Пример вопроса: "Если я хочу более высокую дозу коллагена, чем в капсулах, какой морской продукт для этого подходит и как он обрабатывается для лучшего усвоения?"
 """
@@ -54,6 +57,7 @@ HELP_MESSAGE = """📖 Справка по использованию бота:
 /start - приветствие
 /help - эта справка
 /stats - статистика базы знаний
+/logs - получить ваши логи в CSV
 
 🔹 Как работает бот:
 1. Я ищу интересующую вас информацию в базе знаний
@@ -77,8 +81,9 @@ def _message_chunks(text: str) -> list[str]:
 class TelegramBot:
     """Команды бота и ответы через RAGPipeline."""
 
-    def __init__(self, pipeline: RAGPipeline):
+    def __init__(self, pipeline: RAGPipeline, db_logger: DatabaseLogger):
         self.pipeline = pipeline
+        self.db_logger = db_logger
         logger.info("TelegramBot инициализирован")
 
     async def start_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -95,6 +100,7 @@ class TelegramBot:
         """Обработчик команды /stats."""
         try:
             stats = await asyncio.to_thread(self.pipeline.get_stats)
+            log_stats = await asyncio.to_thread(self.db_logger.get_stats)
             vector_stats = stats["vector_store"]
             cache_stats = stats["cache"]
             stats_message = f"""📊 Статистика:
@@ -106,6 +112,12 @@ class TelegramBot:
 💾 Кеш:
   • Записей: {cache_stats['total_entries']}
 
+📝 Логи:
+  • Всего запросов: {log_stats['total_requests']}
+  • Из кеша: {log_stats['cached_requests']}
+  • Уникальных пользователей: {log_stats['unique_users']}
+  • Среднее время ответа: {log_stats['avg_response_time_ms']:.0f} мс
+
 🤖 Модель: {stats['model']}
 
 ✅ Бот готов отвечать на ваши вопросы!
@@ -115,22 +127,74 @@ class TelegramBot:
             logger.error("Ошибка получения статистики: %s", e)
             await update.message.reply_text(f"❌ Ошибка получения статистики: {e}")
 
+    async def logs_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Отправляет пользователю CSV с его собственными вопросами и ответами."""
+        user_id = str(update.effective_user.id)
+        filename = f"logs_{user_id}_{int(time.time())}.csv"
+        try:
+            csv_content = await asyncio.to_thread(
+                self.db_logger.export_to_csv, None, user_id
+            )
+            if not csv_content:
+                await update.message.reply_text("📝 Логов для вашего пользователя не найдено.")
+                return
+
+            with open(filename, "w", encoding="utf-8") as log_file:
+                log_file.write(csv_content)
+            with open(filename, "rb") as log_file:
+                await update.message.reply_document(
+                    document=log_file,
+                    filename=filename,
+                    caption="📊 Ваши логи взаимодействий с ботом",
+                )
+        except Exception as e:
+            logger.error("Ошибка экспорта логов: %s", e)
+            await update.message.reply_text(f"❌ Ошибка при экспорте логов: {e}")
+        finally:
+            if os.path.exists(filename):
+                os.remove(filename)
+
     async def handle_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Обработчик текстового вопроса. В чат уходит только текст ответа."""
         user = update.effective_user
         user_query = update.message.text
+        user_id = str(user.id)
+        username = user.username or user.first_name or "Unknown"
         logger.info("Получен вопрос от %s (ID: %s): %s", user.first_name, user.id, user_query)
 
         await update.message.chat.send_action(action=ChatAction.TYPING)
+        start_time = time.time()
 
         try:
             result = await asyncio.to_thread(self.pipeline.query, user_query)
-            for chunk in _message_chunks(result["answer"]):
+            answer = result["answer"]
+            response_time_ms = int((time.time() - start_time) * 1000)
+            await asyncio.to_thread(
+                self.db_logger.log_interaction,
+                user_query,
+                answer,
+                "telegram",
+                user_id,
+                username,
+                result["from_cache"],
+                response_time_ms,
+            )
+            for chunk in _message_chunks(answer):
                 await update.message.reply_text(chunk)
             logger.info("Ответ отправлен пользователю %s", user.id)
         except Exception as e:
             logger.error("Ошибка обработки сообщения: %s", e, exc_info=True)
             await update.message.reply_text(ERROR_MESSAGE)
+            await asyncio.to_thread(
+                self.db_logger.log_interaction,
+                user_query,
+                ERROR_MESSAGE,
+                "telegram",
+                user_id,
+                username,
+                False,
+                int((time.time() - start_time) * 1000),
+            )
 
 
 def main():
@@ -150,11 +214,13 @@ def main():
         model="gpt-4o-mini",
     )
 
-    bot = TelegramBot(pipeline)
+    db_logger = DatabaseLogger(db_path="logs.db")
+    bot = TelegramBot(pipeline, db_logger)
     application = Application.builder().token(os.environ["TELEGRAM_BOT_TOKEN"]).build()
     application.add_handler(CommandHandler("start", bot.start_command))
     application.add_handler(CommandHandler("help", bot.help_command))
     application.add_handler(CommandHandler("stats", bot.stats_command))
+    application.add_handler(CommandHandler("logs", bot.logs_command))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, bot.handle_message))
 
     print("Бот запущен. Остановка: Ctrl+C")
